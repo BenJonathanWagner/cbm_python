@@ -159,6 +159,35 @@ class HBIConfig:
     keep_best_iterate: bool = False
     divergence_tol: Optional[float] = None
 
+    # ---------------------------------------------------------------------
+    # E step starts and failed refits
+    # ---------------------------------------------------------------------
+    # estep_num_init / estep_num_init_med / estep_num_init_up: starting points
+    #   for the refit of each person in every E step. The refit always starts
+    #   from the group mean and from the previous estimate; these numbers
+    #   set the random starts on top, with the same meaning as num_init,
+    #   num_init_med and num_init_up in optimization.Config. The defaults
+    #   0 / 0 / 3 are the values that used to be hard coded in hbi.py: the two
+    #   fixed starts, plus up to one random start when neither passes the check.
+    #
+    # estep_keep_previous: what happens to a person whose refit still fails
+    #   (flag 0, NaN, or |theta| > 1000). False (default) keeps the original
+    #   design: the person is reset to the group mean, with the group precision
+    #   in place of their own curvature. True keeps the better of the failed
+    #   refit and the previous estimate under the current prior, with the
+    #   Hessian recomputed there and its eigenvalues floored at the smallest
+    #   eigenvalue of the prior precision. The group mean is then used only if
+    #   neither is usable. A reset discards the data of that person for the
+    #   iteration and can lower L by hundreds of nats, enough to trigger
+    #   divergence_tol.
+    #
+    # Each E step logs how many refits failed and what happened to them, and
+    # qhquad.flag / qhquad.fallback keep the per person outcome in the result.
+    estep_num_init: int = 0
+    estep_num_init_med: int = 0
+    estep_num_init_up: int = 3
+    estep_keep_previous: bool = False
+
     def __post_init__(self):
         # -----------------------
         # verbose
@@ -245,3 +274,18 @@ class HBIConfig:
             if self.divergence_tol <= 0:
                 raise ValueError("divergence_tol must be positive (or None to disable)")
             self.divergence_tol = float(self.divergence_tol)
+
+        # -----------------------
+        # E step starts / estep_keep_previous
+        # -----------------------
+        for name in ("estep_num_init", "estep_num_init_med", "estep_num_init_up"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"{name} must be a non negative integer")
+        if self.estep_num_init_med < self.estep_num_init:
+            raise ValueError("estep_num_init_med must be >= estep_num_init")
+        if self.estep_num_init_up < self.estep_num_init_med:
+            raise ValueError("estep_num_init_up must be >= estep_num_init_med")
+        if not isinstance(self.estep_keep_previous, (bool, int)):
+            raise ValueError("estep_keep_previous must be a bool")
+        self.estep_keep_previous = bool(self.estep_keep_previous)

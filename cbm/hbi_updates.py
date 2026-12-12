@@ -715,7 +715,14 @@ def hbi_qhquad(
     qmutau: List[GaussianGammaDistribution],
     qh: IndividualPosterior,
     fid,
+    keep_previous: bool = False,
 ) -> IndividualPosterior:
+    """E step: refit every person under the current group prior.
+
+    keep_previous (HBIConfig.estep_keep_previous): if a refit fails (flag 0,
+    NaN, or |theta| > 1000), keep the better of the failed refit and the
+    previous estimate instead of resetting the person to the group mean.
+    """
     N = len(data)
     K = len(models)
     verbose_vec = np.zeros(K, dtype=int)
@@ -725,7 +732,8 @@ def hbi_qhquad(
     Ainvdiag_list = []
     Ainv_list = []  # <--- NEW: List to hold the full matrices for all models
     logf = np.zeros((K, N), dtype=float)
-    flag = np.zeros((K, N), dtype=int)
+    flag = np.zeros((K, N), dtype=float)   # float: the optimizer returns 1, 0.5 or 0
+    fallback = np.zeros((K, N), dtype=int)  # 0 refit used, 1 kept previous/failed refit, 2 reset
     logdetA = np.zeros((K, N), dtype=float)
     for k in range(K):
         a_k = np.asarray(qmutau[k].a)
@@ -773,16 +781,52 @@ def hbi_qhquad(
             is_runaway = np.any(np.abs(theta_kn) > 1000.0)
             
             if flag_kn == 0 or is_invalid or is_runaway:
-                # Revert to the stable group prior to prevent matrix poisoning
-                theta_kn = prior.mean.flatten()
-                A_kn = prior.precision
-                try:
-                    logf_kn = log_posterior(theta_kn, models[k], data[n], prior.mean.flatten(), prior.precision)
-                    if not np.isfinite(logf_kn):
-                        logf_kn = -1e6
-                except Exception:
-                    logf_kn = -1e6  # Ultimate fallback
-            
+                if keep_previous:
+                    # Keep the better of the previous estimate and the failed
+                    # refit under the CURRENT prior, with the Hessian recomputed
+                    # there and its eigenvalues floored at the smallest eigenvalue
+                    # of the prior precision (never less certain than the prior alone).
+                    pm_k = prior.mean.flatten()
+                    cands = [np.asarray(cfg.inits, dtype=float).ravel()]
+                    if not is_invalid and not is_runaway:
+                        cands.append(np.asarray(theta_kn, dtype=float).ravel())
+                    best_th, best_lf = None, -np.inf
+                    for th_c in cands:
+                        if th_c.shape != pm_k.shape or not np.all(np.isfinite(th_c)) or np.any(np.abs(th_c) > 1000.0):
+                            continue
+                        try:
+                            lf_c = log_posterior(th_c, models[k], data[n], pm_k, prior.precision)
+                        except Exception:
+                            continue
+                        if np.isfinite(lf_c) and lf_c > best_lf:
+                            best_th, best_lf = th_c, lf_c
+                    A_c = None
+                    if best_th is not None:
+                        try:
+                            from .optimization import BFGSOptimizer
+                            negpost = lambda x: -log_posterior(x, models[k], data[n], pm_k, prior.precision)
+                            A_c = BFGSOptimizer(Dk, config=cfg).compute_hessian(negpost, best_th, epsilon=1e-5)
+                            floor = max(1e-6, float(np.linalg.eigvalsh((prior.precision + prior.precision.T) / 2.0).min()))
+                            A_c = make_positive_definite((A_c + A_c.T) / 2.0, min_eig=floor)
+                            if not np.all(np.isfinite(A_c)):
+                                A_c = None
+                        except Exception:
+                            A_c = None
+                    if best_th is not None and A_c is not None:
+                        theta_kn, A_kn, logf_kn = best_th, A_c, best_lf
+                        fallback[k, n] = 1
+                if fallback[k, n] == 0:
+                    # Revert to the stable group prior to prevent matrix poisoning
+                    fallback[k, n] = 2
+                    theta_kn = prior.mean.flatten()
+                    A_kn = prior.precision
+                    try:
+                        logf_kn = log_posterior(theta_kn, models[k], data[n], prior.mean.flatten(), prior.precision)
+                        if not np.isfinite(logf_kn):
+                            logf_kn = -1e6
+                    except Exception:
+                        logf_kn = -1e6  # Ultimate fallback
+
             # Force strict symmetry and add jitter to prevent -inf log-determinants
             A_kn = (A_kn + A_kn.T) / 2.0
             A_kn = A_kn + np.eye(Dk) * 1e-8
@@ -814,7 +858,9 @@ def hbi_qhquad(
         parameters=theta_list,
         hessian_inv_diag=Ainvdiag_list,
         log_det_hessian=logdetA,
-        hessian_inv=Ainv_list  # <--- NEW: Add to the returned dataclass
+        hessian_inv=Ainv_list,  # <--- NEW: Add to the returned dataclass
+        flag=flag,
+        fallback=fallback,
     )
     return qh_new
 

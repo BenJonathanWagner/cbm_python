@@ -193,15 +193,23 @@ def hbi_run(data: List[Any], user_input: Dict[str, Any], inits: Dict[str, Any], 
     verbose_multiK = bool(verbose and (K > 1) and (not isnull))
     fid_multiK = fid if (K > 1 and not isnull) else None
 
+    # E step starts and failed refits (see HBIConfig.estep_*)
+    estep_num_init = int(getattr(config, 'estep_num_init', 0))
+    estep_num_init_med = int(getattr(config, 'estep_num_init_med', 0))
+    estep_num_init_up = int(getattr(config, 'estep_num_init_up', 3))
+    estep_keep_previous = bool(getattr(config, 'estep_keep_previous', False))
+
     optconfigs = []
     for k in range(K):
         d = len(pmutau[k].a) if isinstance(pmutau[k], GaussianGammaDistribution) else len(pmutau[k]["a"])
         optfigk = {}
         if len(optconfigs_in) > 0:
             optfigk = deepcopy(optconfigs_in[k])
-        optfigk.num_init = 0
-        optfigk.num_init_med = 0
-        optfigk.num_init_up = 3
+        # E step starts: the group mean and the previous estimate are always
+        # tried; these add random starts (defaults 0 / 0 / 3 as before)
+        optfigk.num_init = estep_num_init
+        optfigk.num_init_med = estep_num_init_med
+        optfigk.num_init_up = estep_num_init_up
         optfigk.verbose = False
         optconfigs.append(optfigk)
 
@@ -300,7 +308,15 @@ def hbi_run(data: List[Any], user_input: Dict[str, Any], inits: Dict[str, Any], 
         qm, bound_qm = hbi_qm(pm, Nbar)
         bound.qm = bound_qm
         bound, _ = hbi_bound(bound, "qm")
-        qhquad = hbi_qhquad(models, data, optconfigs, qmutau, qhquad, fid)
+        qhquad = hbi_qhquad(models, data, optconfigs, qmutau, qhquad, fid,
+                            keep_previous=estep_keep_previous)
+        if qhquad.fallback is not None:
+            _n_fail = int(np.sum(qhquad.fallback > 0))
+            _n_kept = int(np.sum(qhquad.fallback == 1))
+            _n_reset = int(np.sum(qhquad.fallback == 2))
+            hbi_log(verbose, fid,
+                    f"  E step: {_n_fail} of {qhquad.fallback.size} refits failed the check "
+                    f"({_n_kept} kept their previous estimate, {_n_reset} reset to the group mean)\n")
         
         ##
     

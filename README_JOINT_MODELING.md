@@ -203,7 +203,7 @@ All four reduce to upstream's expressions for an all-singleton mask.
 
 ## 3. Configuration API added
 
-All six new fields default to values that leave upstream behaviour unchanged.
+All ten new fields default to values that leave upstream behaviour unchanged.
 
 ```python
 HBIConfig(
@@ -213,6 +213,10 @@ HBIConfig(
     recenter_a0       = False,  # bool
     keep_best_iterate = False,  # bool
     divergence_tol    = None,   # float | None
+    estep_num_init      = 0,      # int, random starts per E step refit (see 5.5)
+    estep_num_init_med  = 0,      # int
+    estep_num_init_up   = 3,      # int
+    estep_keep_previous = False,  # bool
 )
 ```
 
@@ -317,6 +321,17 @@ keep their behaviour; see §7.8 for the question of whether that is the right
 call.
 
 **`keep_best_iterate` / `divergence_tol`** — see §5.3.
+
+**`estep_num_init`, `estep_num_init_med`, `estep_num_init_up`** set the random starts of
+the refit of each person in every E step, on top of the two fixed starts (group mean and
+previous estimate). They have the same meaning as `num_init`, `num_init_med` and
+`num_init_up` in `optimization.Config`. The defaults 0, 0 and 3 are the values that
+used to be hard coded in `hbi.py`.
+
+**`estep_keep_previous`** decides what happens to a person whose E step refit still
+fails the check (flag 0, NaN, or `|theta| > 1000`). With the default `False` the person
+is reset to the group mean as before. With `True` the person keeps the better of the
+failed refit and the previous estimate, see §5.5.
 
 ---
 
@@ -490,7 +505,7 @@ underflow.
 
 ### 4.6 `cbm/optimization.py`
 
-One change, in `BFGSOptimizer.optimize`:
+Two changes, both in `BFGSOptimizer.optimize`. The first:
 
 ```python
 # upstream
@@ -503,6 +518,24 @@ if best_result is None or (np.isfinite(result.f) and result.f < best_f):
 returns NaN, and then raises `AttributeError` on `best_result.x` in the Hessian
 call rather than returning `flag = 0`. Behaviourally identical whenever any
 restart produces a finite objective.
+
+The second keeps the best result over **all** rounds of starts. Upstream sets
+`best_f = np.inf` and `best_result = None` at the start of every round, so after
+a retry only the new random starts were compared and an earlier, better result
+was discarded. In the E step, where a person gets the group mean and the previous
+estimate as starts plus one random start, this meant that a person whose first
+two starts failed the check received whatever the single random start found. On
+real data (continuous confidence readout) we saw a returned fit 4 nats worse than
+one the optimizer had already found. The comparison now also treats a best_f that
+is not finite as +inf, so a NaN first start can no longer block every later finite
+start:
+
+```python
+if best_result is None or (np.isfinite(result.f) and
+                           (not np.isfinite(best_f) or result.f < best_f)):
+```
+
+This is a bug fix and not optional, see §7.4.
 
 ### 4.7 `cbm/__init__.py`
 
@@ -577,6 +610,35 @@ Apple-silicon BLAS builds for matrices that `np.linalg.inv` (LU) handled fine.
 `_cap_eigenvalues` therefore check `isfinite` on the *result*, not just catch
 `LinAlgError`. If this is not a problem you have seen, these loops are inert
 overhead and could reasonably be reduced to a single call.
+
+### 5.5 Failed E step refits
+
+When the E step refit of a person fails the check (flag 0, NaN, or `|theta| > 1000`),
+`hbi_qhquad` resets the person to the group mean and uses the group precision in
+place of their own curvature. That discards the data of this person for the iteration.
+With the continuous confidence readout we measured what such a reset costs in a
+linked SDT fit of 50 people. Resetting single people would lower the bound by up
+to about 1150 nats, and in a forced failure test the log posterior of one person fell
+from -965 to -2098. A run in which this happened at iteration 2 showed dL of -1395
+and was stopped by `divergence_tol`. Which person fails can differ between runs,
+because the extra start is random.
+
+`estep_keep_previous=True` keeps the better of the failed refit and the previous
+estimate, both evaluated under the current prior. The Hessian is recomputed at
+that point and its eigenvalues are floored at the smallest eigenvalue of the prior
+precision, so the person is never treated as less certain than the group prior
+alone. The group mean is used only if neither point is usable. The default stays
+`False`, because the reset is part of the original design.
+
+Each E step now logs how many refits failed and what happened to them:
+
+```
+  E step: 2 of 50 refits failed the check (2 kept their previous estimate, 0 reset to the group mean)
+```
+
+and `result.math.qhquad.flag` and `result.math.qhquad.fallback` keep the per person
+outcome (fallback 0 refit used, 1 kept, 2 reset). The number of E step starts was
+hard coded in `hbi.py` and is now set through `HBIConfig.estep_num_init*`.
 
 ---
 
@@ -675,7 +737,7 @@ They should probably be config fields. The `-1e6` loglik in particular is a
 hard-coded number on the same scale as real log-likelihoods for short
 experiments, which is a latent bug for anyone with few trials per subject.
 
-### 7.4 Two behavioural changes that are **not** opt-in
+### 7.4 Three behavioural changes that are **not** opt-in
 
 We would flag these especially, because they alter standard, non-joint runs:
 
@@ -689,6 +751,9 @@ We would flag these especially, because they alter standard, non-joint runs:
    collapsed model can produce `S_dd <= 0`; the consequence is that `dx`, and
    therefore the `dx < tolx` stopping rule, differ marginally from upstream even
    for well-behaved runs.
+3. **The optimizer keeps the best result over all rounds of starts** (§4.6).
+   This changes results only for fits where a retry happened, and only towards
+   a better objective. It affects individual fits and E step refits alike.
 
 In addition, the Hessian jitter (`+1e-8 I`), `safe_invert`'s jitter and the
 `hbi_init` / `hbi_qhquad` scrubbers all run unconditionally, so

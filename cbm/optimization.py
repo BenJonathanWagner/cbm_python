@@ -339,6 +339,14 @@ class BFGSOptimizer:
         # Determine initial number of attempts
         n_attempts = self.num_init
 
+        # Best result over ALL rounds. These used to be reset at the start of
+        # every round, so after a retry only the new random starts were compared
+        # and an earlier, better fit (e.g. the warm start) was lost.
+        best_f = np.inf
+        best_result = None
+        best_history_x = []
+        best_history_f = []
+
         while True:
             # Generate list of initial points for this round
             init_points = []
@@ -369,12 +377,7 @@ class BFGSOptimizer:
                 for init_pt in random_inits:
                     init_points.append(init_pt)
 
-            # Run optimization from each initial point
-            best_f = np.inf
-            best_result = None
-            best_history_x = []
-            best_history_f = []
-
+            # Run optimization from each initial point (best_* carry over rounds)
             for i, x0 in enumerate(init_points):
                 result = self._single_optimization(func, x0)
                 self.all_results.append(result)
@@ -383,7 +386,10 @@ class BFGSOptimizer:
                 # Use `best_result is None` as the first-run guard so that NaN
                 # f-values (which make NaN < inf == False) don't leave
                 # best_result as None and crash the Hessian computation below.
-                if best_result is None or (np.isfinite(result.f) and result.f < best_f):
+                # A best_f that is not finite counts as +inf, so a NaN first run
+                # cannot block every later finite run (NaN < x is always False).
+                if best_result is None or (np.isfinite(result.f) and
+                                           (not np.isfinite(best_f) or result.f < best_f)):
                     best_f = result.f
                     best_result = result
                     best_history_x = self._temp_history_x
